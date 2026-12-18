@@ -3,7 +3,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Hosting;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.IdentityModel.Tokens;
 using System.Security.Claims;
 
@@ -30,66 +32,111 @@ public abstract class BaseStartup
             services.AddSingleton<IAmazonDynamoDB, AmazonDynamoDBClient>();
         }
 
-        services.AddAuthentication("Bearer")
-            .AddJwtBearer("Bearer", options =>
+        // The HTTP API has already validated the signature, issuer, audience
+        // and expiry. Its Lambda adapter populates HttpContext.User from the
+        // authorizer context. Do not attempt a second JWT validation against
+        // the old pool's embedded signing keys inside the private VPC.
+        var useGatewayIdentity =
+            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AWS_LAMBDA_FUNCTION_NAME")) &&
+            !string.Equals(Environment.GetEnvironmentVariable("AWS_SAM_LOCAL"), "true",
+                StringComparison.OrdinalIgnoreCase);
+
+        var scheme = useGatewayIdentity
+            ? ApiGatewayAuthenticationHandler.SchemeName
+            : JwtBearerDefaults.AuthenticationScheme;
+
+        var authentication = services.AddAuthentication(scheme);
+        if (useGatewayIdentity)
+        {
+            authentication.AddScheme<AuthenticationSchemeOptions, ApiGatewayAuthenticationHandler>(
+                scheme, _ => { });
+        }
+        else
+        {
+            // For real local HTTP requests, configure the pool and app client
+            // for the environment under test. Retrieve signing keys using OIDC
+            // discovery instead of bundling keys from one AWS account.
+            var issuer = Environment.GetEnvironmentVariable("COGNITO_JWT_ISSUER");
+            var audience = Environment.GetEnvironmentVariable("COGNITO_JWT_AUDIENCE");
+            var configured = !string.IsNullOrWhiteSpace(issuer) &&
+                             !string.IsNullOrWhiteSpace(audience);
+
+            authentication.AddJwtBearer(scheme, options =>
             {
+                if (configured)
+                    options.Authority = issuer;
+
+                options.RequireHttpsMetadata = true;
+                options.MapInboundClaims = false;
                 options.TokenValidationParameters = new TokenValidationParameters
                 {
                     ValidateIssuer = true,
-                    ValidIssuer = "https://cognito-idp.eu-west-2.amazonaws.com/eu-west-2_EaNz6cSp0", //todo - should ideally be an env var or config value
-                    ValidateAudience = false,
-                    ValidAudience = "517s6c84jo5i3lqste5idb0o4c", // Cognito App Client ID //tpdo - should ideally be an env var or config value
+                    ValidIssuer = issuer,
+                    ValidateAudience = true,
+                    ValidAudience = audience,
                     ValidateLifetime = true,
                     ValidateIssuerSigningKey = true,
-                    IssuerSigningKeyResolver = (token, securityToken, kid, validationParameters) =>
-                    {
-                        var assembly = typeof(BaseStartup).Assembly;
-                        using var stream = assembly.GetManifestResourceStream(
-                            "AI4NGExperimentManagement.Shared.Resources.jwks.json");
-                        if (stream == null)
-                            throw new FileNotFoundException("Embedded JWKS resource not found.");
-
-                        using var reader = new StreamReader(stream);
-                        var jwksJson = reader.ReadToEnd();
-                        var jwks = new JsonWebKeySet(jwksJson);
-                        return jwks.Keys;
-                    },
+                    RequireSignedTokens = true,
+                    RequireExpirationTime = true,
                     NameClaimType = "cognito:username",
-                    RoleClaimType = "cognito:groups",
+                    RoleClaimType = "cognito:groups"
                 };
 
-                //Fallback logic for tokens that use "username" instead of "cognito:username"
                 options.Events = new JwtBearerEvents
                 {
+                    OnMessageReceived = context =>
+                    {
+                        if (!configured)
+                            context.Fail("Local Cognito JWT authentication is not configured.");
+                        return Task.CompletedTask;
+                    },
                     OnTokenValidated = context =>
                     {
-                        var principal = context.Principal;
-                        var identity = principal?.Identity as ClaimsIdentity;
-                        var usernameClaim = identity?.FindFirst("cognito:username") ??
-                                            identity?.FindFirst("username");
-                        if (identity != null && usernameClaim != null)
+                        var identity = context.Principal?.Identity as ClaimsIdentity;
+
+                        // Local validation is for Cognito ID tokens: the
+                        // configured app client is checked against aud.
+                        if (identity?.FindFirst("token_use")?.Value != "id" ||
+                            string.IsNullOrWhiteSpace(identity.FindFirst("sub")?.Value))
                         {
-                            // Add a standard Name claim so User.Identity.Name is always populated
-                            identity.AddClaim(new Claim(ClaimTypes.Name, usernameClaim.Value));
+                            context.Fail("A valid Cognito ID token is required.");
+                            return Task.CompletedTask;
                         }
+
+                        var usernameClaim = identity.FindFirst("cognito:username") ??
+                                            identity.FindFirst("username");
+                        if (usernameClaim != null)
+                            identity.AddClaim(new Claim(ClaimTypes.Name, usernameClaim.Value));
+
                         return Task.CompletedTask;
                     }
                 };
             });
-
+        }
 
         services.AddAuthorization(options =>
         {
+            // Explicitly use the selected scheme so an unverified principal
+            // cannot satisfy the policy when authentication fails. Require
+            // authentication even for controllers without [Authorize].
+            options.DefaultPolicy = new AuthorizationPolicyBuilder(scheme)
+                .RequireAuthenticatedUser().Build();
+            options.FallbackPolicy = options.DefaultPolicy;
+
             options.AddPolicy("ResearcherPolicy", policy =>
             {
+                policy.AddAuthenticationSchemes(scheme);
                 policy.RequireAuthenticatedUser();
-                policy.RequireClaim("cognito:groups", "Researcher");
+                policy.RequireAssertion(context =>
+                    AuthenticationService.HasGroup(context.User, "Researcher"));
             });
 
             options.AddPolicy("ParticipantPolicy", policy =>
             {
+                policy.AddAuthenticationSchemes(scheme);
                 policy.RequireAuthenticatedUser();
-                policy.RequireClaim("cognito:groups", "Participant");
+                policy.RequireAssertion(context =>
+                    AuthenticationService.HasGroup(context.User, "Participant"));
             });
         });
 

@@ -26,6 +26,36 @@ AI4NGExperimentManagement/
 # File: postman/postman-local-collection.json
 ```
 
+### Authentication
+
+Deployed Experiments and Questionnaires Lambdas use the authenticated JWT identity supplied
+by the API Gateway HTTP API v2 adapter. The researcher and participant routes must remain
+attached to their respective Cognito JWT authorizers. Do not expose the Lambda through a
+Function URL or grant untrusted callers direct invocation permission: API Gateway validates
+the tokens, and the Lambda trusts its authorizer context. No embedded JWKS or fixed pool ID
+is used by the deployed authentication path. Existing researcher group checks in the
+controllers remain in effect (an Admin-only account is not automatically a Researcher).
+
+For local HTTP execution (including SAM Local), set the issuer and app client for the pool
+you are testing, and authenticate using a Cognito **ID token**:
+
+```powershell
+$env:COGNITO_JWT_ISSUER = "https://cognito-idp.<region>.amazonaws.com/<user-pool-id>"
+$env:COGNITO_JWT_AUDIENCE = "<app-client-id>"
+```
+
+For SAM Local, pass these settings to both functions via the local environment JSON as
+appropriate for your test. Use the researcher pool/client to exercise researcher operations
+and the participant pool/client for participant operations. Local authentication fetches the
+pool signing keys through HTTPS OIDC discovery, validates signature, issuer, audience and
+expiry, and requires the ID token subject. Local HTTP calls without valid authentication
+are rejected; controller unit tests may still use their existing authentication mocks.
+
+The deployed path supports both ID and access tokens accepted by the configured JWT
+authorizers. Group checks support individual group claims and the flattened
+space-separated bracketed Cognito group arrays from HTTP API v2. Group matching is exact;
+commas and quotes are not interpreted as group delimiters.
+
 ## Deployment and tooling overview
 
 This repository uses AWS SAM as the primary deployment mechanism:
